@@ -40,6 +40,9 @@ local CONFIG = {
     VoidTweenTime           = 0.05,
     VoidReturnTime          = 0.05,
     VoidCoord               = 1e12,
+
+    KnifeBackOffset         = 4,
+    KnifeHeightOffset       = 2.5,
 }
 
 local RagebotEnabled   = false
@@ -56,7 +59,6 @@ local lastKillPlayedFor = nil
 local lastShootSoundTime = 0
 local lastNotifTime     = 0
 
--- idempotent return-to-saved latches
 local AtSavedPosition   = false
 local PendingReturn     = false
 
@@ -71,7 +73,6 @@ local VoidLoopActive    = false
 local VoidTween         = nil
 local VoidReturning     = false
 
--- Character tab state
 local WalkSpeedEnabled  = false
 local WalkSpeedValue    = 16
 local InfJumpEnabled    = false
@@ -515,51 +516,41 @@ local function IsEnemyDuel(player)
     if not player or player == LocalPlayer then return false end
     local dc = GetDuelController()
     if not dc then return false end
-
     local myDuel = nil
     local ok, duel = pcall(function() return dc:GetDuel(LocalPlayer) end)
     if not ok or not duel then return false end
     myDuel = duel
-
     local myDueler = duel.LocalDueler
     if not myDueler then return false end
     local myTeam
     local ok2, t = pcall(function() return myDueler:Get("TeamID") end)
     if ok2 then myTeam = t end
     if myTeam == nil then return false end
-
     local ok3, theirDuel = pcall(function() return dc:GetDuel(player) end)
     if not ok3 or not theirDuel then return false end
     if theirDuel ~= myDuel then return false end
-
     local theirDueler = theirDuel:GetDueler(player)
     if not theirDueler then return false end
     local ok4, theirTeam = pcall(function() return theirDueler:Get("TeamID") end)
     if not ok4 or theirTeam == nil then return false end
-
     return theirTeam ~= myTeam
 end
 
 local function IsEnemyNonDuel(player)
     if not player or player == LocalPlayer then return false end
-
     local myChar = LocalPlayer.Character
     if not myChar then return false end
     local myHum = myChar:FindFirstChildOfClass("Humanoid")
     if not myHum or myHum.Health <= 0 then return false end
-
     local char = player.Character
     if not char then return false end
     local hum = char:FindFirstChildOfClass("Humanoid")
     if not hum or hum.Health <= 0 then return false end
-
     local myPlayerTeam = LocalPlayer.Team
     local theirPlayerTeam = player.Team
-
     if myPlayerTeam ~= nil and theirPlayerTeam ~= nil then
         return theirPlayerTeam ~= myPlayerTeam
     end
-
     return true
 end
 
@@ -582,6 +573,11 @@ local function GetHead(player)
     local char = player.Character
     if not char then return nil end
     return char:FindFirstChild("Head") or char:FindFirstChild("HumanoidRootPart")
+end
+local function GetRoot(player)
+    local char = player.Character
+    if not char then return nil end
+    return char:FindFirstChild("HumanoidRootPart")
 end
 local function GetHumanoid(player)
     local char = player.Character
@@ -705,6 +701,20 @@ local function IsAimbotWeapon(gun)
     local _, isAim = GetWeaponName(gun)
     return isAim
 end
+local function IsKnife(gun)
+    if not gun then return false end
+    local candidates = { gun.Name, gun._name }
+    local ok, infoName = pcall(function() return gun.Info and gun.Info.Name end)
+    if ok and type(infoName) == "string" then table.insert(candidates, infoName) end
+    local ok2, getVal = pcall(function() return gun:Get("Name") end)
+    if ok2 and type(getVal) == "string" then table.insert(candidates, getVal) end
+    for _, c in ipairs(candidates) do
+        if type(c) == "string" and c:lower():find("knife", 1, true) then
+            return true
+        end
+    end
+    return false
+end
 
 local function IsReloading(gun)
     if not gun then return false end
@@ -744,6 +754,10 @@ local function ApplyCooldownScale(gun)
     if Power >= 350 then
         gun._equip_finish  = 0
         gun._pending_equip = 0
+    end
+
+    if gun._attack_cooldown ~= nil then
+        gun._attack_cooldown = 0
     end
 end
 
@@ -975,6 +989,45 @@ local function FireShotsSilent(head, count)
     return fired
 end
 
+local function TeleportBehindTarget(targetPlayer)
+    if not targetPlayer then return end
+    local myChar = LocalPlayer.Character
+    local myRoot = myChar and myChar:FindFirstChild("HumanoidRootPart")
+    if not myRoot then return end
+    local tRoot = GetRoot(targetPlayer)
+    if not tRoot then return end
+
+    local behind = tRoot.CFrame.LookVector * -CONFIG.KnifeBackOffset
+    local spawnPos = tRoot.Position + behind + Vector3.new(0, CONFIG.KnifeHeightOffset, 0)
+    myRoot.CFrame = CFrame.new(spawnPos, tRoot.Position)
+    myRoot.Velocity = Vector3.zero
+end
+
+local function StabTarget(targetPlayer)
+    local gun = GetEquippedGun()
+    if not gun then return 0 end
+    local fighter = gun.ClientFighter
+    if not fighter or not fighter:IsAlive() then return 0 end
+
+    TeleportBehindTarget(targetPlayer)
+
+    local fired = 0
+    for _ = 1, 3 do
+        pcall(ApplyCooldownScale, gun)
+        local ok, res = pcall(function()
+            return fighter:Input("StartAiming")
+        end)
+        if ok and res == true then
+            fired = fired + 1
+            PlayShootSound()
+        end
+        RunService.Heartbeat:Wait()
+    end
+
+    if fired > 0 then PushNotification("STAB") end
+    return fired
+end
+
 local function HookAmmoSignal()
     local gun = GetEquippedGun()
     if not gun then return end
@@ -1072,17 +1125,21 @@ local function ProcessTarget(targetPlayer)
     if not RagebotEnabled then return false end
 
     AtSavedPosition = false
-
-    StartLoopTP(function() return GetHead(targetPlayer) end)
     IsShooting = true
     ScanAndMute(LocalPlayer.Character)
     ScanAndMute(Camera)
 
-    StartSilentAim(targetPlayer)
+    local isKnifeMode = IsKnife(g0)
+
+    if not isKnifeMode then
+        StartLoopTP(function() return GetHead(targetPlayer) end)
+        StartSilentAim(targetPlayer)
+    end
 
     local wasReloading = false
 
     local function tickReloadReturn(g)
+        if isKnifeMode then return end
         local reloading = IsReloading(g)
         if reloading and not wasReloading then
             wasReloading = true
@@ -1107,6 +1164,14 @@ local function ProcessTarget(targetPlayer)
         if g ~= lastHookedGun then
             lastHookedGun = g
             HookAmmoSignal()
+            isKnifeMode = IsKnife(g)
+            if isKnifeMode then
+                StopLoopTP()
+                StopSilentAim()
+            else
+                StartLoopTP(function() return GetHead(targetPlayer) end)
+                StartSilentAim(targetPlayer)
+            end
         end
 
         if HasForcefield(targetPlayer) then
@@ -1117,11 +1182,15 @@ local function ProcessTarget(targetPlayer)
         local h = GetHead(targetPlayer)
         if not h then break end
 
-        if not IsReloading(g) then
-            if g then
-                local fighter = g.ClientFighter
-                if fighter and fighter:IsAlive() then
-                    FireShotsSilent(h, GetFrameBurst())
+        if isKnifeMode then
+            StabTarget(targetPlayer)
+        else
+            if not IsReloading(g) then
+                if g then
+                    local fighter = g.ClientFighter
+                    if fighter and fighter:IsAlive() then
+                        FireShotsSilent(h, GetFrameBurst())
+                    end
                 end
             end
         end
@@ -1138,7 +1207,7 @@ local function ProcessTarget(targetPlayer)
 
     if wasReloading then
         wasReloading = false
-        if RagebotEnabled and IsShooting and IsLocalAlive() then
+        if RagebotEnabled and IsShooting and IsLocalAlive() and not isKnifeMode then
             StartLoopTP(function() return GetHead(targetPlayer) end)
         end
     end
@@ -1290,9 +1359,6 @@ local function ToggleVoidSpam()
     end
 end
 
--- ============================================================
--- CHARACTER FEATURES (velocity-based)
--- ============================================================
 local function ApplyWalkSpeed()
     if not WalkSpeedEnabled then return end
     local char = LocalPlayer.Character
@@ -1301,16 +1367,12 @@ local function ApplyWalkSpeed()
     if not hum then return end
     local root = char:FindFirstChild("HumanoidRootPart")
     if not root then return end
-
-    -- Read movement input direction (camera-relative) to build horizontal velocity
     local moveVec = hum.MoveDirection
     if moveVec.Magnitude < 0.05 then
-        -- Not actively moving — zero X/Z but keep Y (gravity/falling)
         local v = root.AssemblyLinearVelocity
         root.AssemblyLinearVelocity = Vector3.new(0, v.Y, 0)
         return
     end
-
     local dir = moveVec.Unit
     local v = root.AssemblyLinearVelocity
     root.AssemblyLinearVelocity = Vector3.new(
@@ -1339,13 +1401,6 @@ local function StartCharLoop()
     end)
 end
 
-local function StopCharLoop()
-    if CharLoopConnection then
-        CharLoopConnection:Disconnect()
-        CharLoopConnection = nil
-    end
-end
-
 local function StartJumpRequest()
     if JumpRequestConn then JumpRequestConn:Disconnect() end
     JumpRequestConn = UserInputService.JumpRequest:Connect(function()
@@ -1357,26 +1412,14 @@ local function StartJumpRequest()
         if hum.Health <= 0 then return end
         local root = char:FindFirstChild("HumanoidRootPart")
         if not root then return end
-
-        -- Direct velocity impulse upward; keeps X/Z momentum
         local v = root.AssemblyLinearVelocity
         root.AssemblyLinearVelocity = Vector3.new(v.X, JumpPowerValue, v.Z)
     end)
 end
 
-local function StopJumpRequest()
-    if JumpRequestConn then
-        JumpRequestConn:Disconnect()
-        JumpRequestConn = nil
-    end
-end
-
 StartCharLoop()
 StartJumpRequest()
 
--- ============================================================
--- UI BUILDERS
--- ============================================================
 local Sections = { "Rage", "Combat", "Character", "Visuals", "Discord", "Me", "Config" }
 local sectionButtons = {}
 local activeSection = nil
@@ -1398,14 +1441,12 @@ local function makeControlRow(parent, order)
     row.BackgroundTransparency = 1
     row.LayoutOrder = order
     row.Parent = parent
-
     local layout = Instance.new("UIListLayout")
     layout.FillDirection = Enum.FillDirection.Horizontal
     layout.Padding = UDim.new(0, 6)
     layout.SortOrder = Enum.SortOrder.LayoutOrder
     layout.VerticalAlignment = Enum.VerticalAlignment.Center
     layout.Parent = row
-
     return row
 end
 
@@ -1423,7 +1464,6 @@ local function makeToggleButton(parent, order, getText, onClick)
     btn.Parent = parent
     addCorner(btn, 5)
     local stroke = addStroke(btn, COLORS.Stroke, 1)
-
     btn.MouseEnter:Connect(function()
         btn.BackgroundColor3 = COLORS.AccentHover
         stroke.Color = COLORS.StrokeActive
@@ -1436,7 +1476,6 @@ local function makeToggleButton(parent, order, getText, onClick)
         onClick()
         btn.Text = getText()
     end)
-
     return btn
 end
 
@@ -1456,7 +1495,6 @@ local function makeTextBox(parent, order, placeholder, getValue, onCommit)
     box.Parent = parent
     addCorner(box, 5)
     addStroke(box, COLORS.Stroke, 1)
-
     box.FocusLost:Connect(function()
         local n = tonumber(box.Text)
         if n then
@@ -1465,13 +1503,11 @@ local function makeTextBox(parent, order, placeholder, getValue, onCommit)
             box.Text = tostring(getValue())
         end
     end)
-
     return box
 end
 
 local function buildMeTab(myGen)
     if myGen ~= sectionGeneration then return end
-
     local gameName = "Unknown"
     pcall(function()
         local ok, info = pcall(function()
@@ -1482,12 +1518,10 @@ local function buildMeTab(myGen)
         end
     end)
     if myGen ~= sectionGeneration then return end
-
     local fpsValue = 0
     local lastFpsUpdate = 0
     local frames = 0
     local order = 1
-
     local function addRow(label, getValue)
         if myGen ~= sectionGeneration then return end
         local row = Instance.new("Frame")
@@ -1497,7 +1531,6 @@ local function buildMeTab(myGen)
         row.LayoutOrder = order
         order = order + 1
         row.Parent = ContentBody
-
         local keyLbl = Instance.new("TextLabel")
         keyLbl.Size = UDim2.new(0, 140, 1, 0)
         keyLbl.BackgroundTransparency = 1
@@ -1508,7 +1541,6 @@ local function buildMeTab(myGen)
         keyLbl.TextXAlignment = Enum.TextXAlignment.Left
         keyLbl.TextTruncate = Enum.TextTruncate.AtEnd
         keyLbl.Parent = row
-
         local valLbl = Instance.new("TextLabel")
         valLbl.Size = UDim2.new(1, -150, 1, 0)
         valLbl.Position = UDim2.new(0, 150, 0, 0)
@@ -1520,10 +1552,8 @@ local function buildMeTab(myGen)
         valLbl.TextXAlignment = Enum.TextXAlignment.Left
         valLbl.TextTruncate = Enum.TextTruncate.AtEnd
         valLbl.Parent = row
-
         table.insert(meLabels, { label = valLbl, getter = getValue })
     end
-
     addRow("Game:", function() return gameName end)
     addRow("Username:", function() return LocalPlayer.Name end)
     addRow("Display Name:", function() return LocalPlayer.DisplayName end)
@@ -1540,9 +1570,7 @@ local function buildMeTab(myGen)
         return "N/A"
     end)
     addRow("FPS:", function() return tostring(math.floor(fpsValue + 0.5)) end)
-
     if myGen ~= sectionGeneration then return end
-
     meTabConnection = RunService.RenderStepped:Connect(function(dt)
         if myGen ~= sectionGeneration then
             clearMeConnection()
@@ -1569,7 +1597,6 @@ end
 
 local function buildRageTab(myGen)
     if myGen ~= sectionGeneration then return end
-
     local order = 1
     local function addButton(label, getText, onClick)
         if myGen ~= sectionGeneration then return end
@@ -1588,7 +1615,6 @@ local function buildRageTab(myGen)
         btn.Parent = ContentBody
         addCorner(btn, 5)
         local stroke = addStroke(btn, COLORS.Stroke, 1)
-
         btn.MouseEnter:Connect(function()
             btn.BackgroundColor3 = COLORS.AccentHover
             stroke.Color = COLORS.StrokeActive
@@ -1601,10 +1627,8 @@ local function buildRageTab(myGen)
             onClick()
             btn.Text = getText()
         end)
-
         return btn
     end
-
     addButton(
         "Ragebot",
         function() return "RAGEBOT: " .. (RagebotEnabled and "ON" or "OFF") end,
@@ -1624,10 +1648,7 @@ end
 
 local function buildCharacterTab(myGen)
     if myGen ~= sectionGeneration then return end
-
     local order = 1
-
-    -- WalkSpeed row
     local wsRow = makeControlRow(ContentBody, order); order = order + 1
     local wsBtn = makeToggleButton(wsRow, 1,
         function() return "WALKSPEED: " .. (WalkSpeedEnabled and "ON" or "OFF") end,
@@ -1642,8 +1663,6 @@ local function buildCharacterTab(myGen)
             PushNotification("WS = " .. tostring(n))
         end
     )
-
-    -- Inf Jump row
     local ijRow = makeControlRow(ContentBody, order); order = order + 1
     local ijBtn = makeToggleButton(ijRow, 1,
         function() return "INF JUMP: " .. (InfJumpEnabled and "ON" or "OFF") end,
@@ -1658,8 +1677,6 @@ local function buildCharacterTab(myGen)
             PushNotification("JP = " .. tostring(n))
         end
     )
-
-    -- Noclip toggle
     local ncBtn = makeToggleButton(ContentBody, order,
         function() return "NOCLIP: " .. (NoclipEnabled and "ON" or "OFF") end,
         function()
@@ -1683,7 +1700,6 @@ local function setActiveSection(name)
     sectionGeneration = sectionGeneration + 1
     local myGen = sectionGeneration
     activeSection = name
-
     for sName, data in pairs(sectionButtons) do
         if sName == name then
             data.stroke.Color = COLORS.StrokeActive
@@ -1693,13 +1709,11 @@ local function setActiveSection(name)
             data.btn.TextColor3 = COLORS.TextDim
         end
     end
-
     ContentTitle.Text = name
     clearMeConnection()
     for _, c in ipairs(ContentBody:GetChildren()) do
         if c:IsA("GuiObject") then c:Destroy() end
     end
-
     if name == "Rage" then
         buildRageTab(myGen)
     elseif name == "Character" then
@@ -1723,7 +1737,6 @@ for i, name in ipairs(Sections) do
     btn.Parent = SectionBar
     addCorner(btn, 5)
     local stroke = addStroke(btn, COLORS.Stroke, 1)
-
     btn.MouseEnter:Connect(function()
         if activeSection ~= name then
             btn.BackgroundColor3 = COLORS.AccentHover
@@ -1739,7 +1752,6 @@ for i, name in ipairs(Sections) do
     btn.MouseButton1Click:Connect(function()
         setActiveSection(name)
     end)
-
     sectionButtons[name] = { btn = btn, stroke = stroke }
 end
 
