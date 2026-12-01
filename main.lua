@@ -11,6 +11,7 @@ local TweenService     = game:GetService("TweenService")
 local Debris           = game:GetService("Debris")
 local MarketplaceService = game:GetService("MarketplaceService")
 local Stats            = game:GetService("Stats")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
 local LocalPlayer = Players.LocalPlayer
 local Camera      = Workspace.CurrentCamera
@@ -19,6 +20,7 @@ local CONFIG = {
     ToggleKey               = Enum.KeyCode.RightShift,
     ForcefieldCheckInterval = 0.1,
     TargetRecheckInterval   = 0.25,
+    FireRate                = 0.0002,
 
     AimbotWeapons           = {
         "handgun", "pistol", "glock", "m1911", "deagle",
@@ -28,22 +30,21 @@ local CONFIG = {
     ShootSoundId            = "rbxassetid://16537449730",
     KillSoundId             = "rbxassetid://7755491383",
 
-    SilentAimPriority       = Enum.RenderPriority.Camera.Value + 1,
-    AimPointOffset          = Vector3.new(0, 0, 0),
-    HoldAfterShotFrames     = 1,
+    DesyncBindName          = "__rage_restore",
+    DesyncBindPriority      = 101,
+    DesyncDistance          = 2,
+    DesyncHeight            = 3,
+    DesyncJitter            = 4.5,
+    DesyncPitch             = 44,
+    DesyncYaw               = 180,
+    DesyncRoll              = 0,
 
     VoidTweenTime           = 0.05,
     VoidReturnTime          = 0.05,
     VoidCoord               = 1e12,
 
-    -- +Z in target's local frame = behind them (Roblox -Z is forward)
-    KnifeDesyncOffset       = Vector3.new(0, 0, 4),
-    GunDesyncOffset         = Vector3.new(0, 0, 0),
-    DesyncBindName          = "__rage_restore",
-    DesyncBindPriority      = 101,
-
-    FireDelay               = 0.005,
-    FireBurst               = 3,
+    TargetCacheDuration     = 0.1,
+    DeflectionCacheDuration = 0.05,
 }
 
 local RagebotEnabled   = false
@@ -65,10 +66,9 @@ local PendingReturn     = false
 
 local TargetMode       = "duel"
 
-local SilentAimActive   = false
-local SilentAimTarget   = nil
-local SilentAimBindName = "RudrawareSilentAim"
-local HoldFramesLeft    = 0
+local targetCache       = { player = nil, root = nil, head = nil, time = 0 }
+local deflectionCache   = { data = {}, time = 0 }
+local deflecting        = {}
 
 local VoidLoopActive    = false
 local VoidTween         = nil
@@ -93,7 +93,6 @@ local ourSoundIds = {
     [CONFIG.ShootSoundId] = true,
     [CONFIG.KillSoundId]  = true,
 }
-
 local mutedSounds = setmetatable({}, { __mode = "k" })
 
 local COLORS = {
@@ -479,20 +478,6 @@ local function HookGunSoundMute(char)
     char.DescendantAdded:Connect(MuteSound)
 end
 
-local function GetCooldownScale()
-    return 1 - (Power / 1000) * 0.999
-end
-
-local DuelController
-local function GetDuelController()
-    if DuelController then return DuelController end
-    local ok, dc = pcall(function()
-        return require(LocalPlayer.PlayerScripts.Controllers.DuelController)
-    end)
-    if ok and dc then DuelController = dc end
-    return DuelController
-end
-
 local FighterController
 local function GetFighterController()
     if FighterController then return FighterController end
@@ -503,27 +488,66 @@ local function GetFighterController()
     return FighterController
 end
 
+local SpectateController
+local function GetSpectateController()
+    if SpectateController then return SpectateController end
+    local ok, sc = pcall(function()
+        return require(LocalPlayer.PlayerScripts.Controllers.SpectateController)
+    end)
+    if ok and sc then SpectateController = sc end
+    return SpectateController
+end
+
+local Utility
+local function GetUtility()
+    if Utility then return Utility end
+    local ok, u = pcall(function()
+        return require(ReplicatedStorage.Modules.Utility)
+    end)
+    if ok and u then Utility = u end
+    return Utility
+end
+
+local EnumLib
+local function GetEnumLib()
+    if EnumLib then return EnumLib end
+    local ok, e = pcall(function()
+        return require(ReplicatedStorage.Modules.EnumLibrary)
+    end)
+    if ok and e then EnumLib = e end
+    return EnumLib
+end
+
+local UseItemRemote
+local function GetUseItemRemote()
+    if UseItemRemote then return UseItemRemote end
+    local ok, r = pcall(function()
+        return ReplicatedStorage.Remotes.Replication.Fighter.UseItem
+    end)
+    if ok then UseItemRemote = r end
+    return UseItemRemote
+end
+
 local function IsEnemyDuel(player)
     if not player or player == LocalPlayer then return false end
-    local dc = GetDuelController()
-    if not dc then return false end
-    local ok, duel = pcall(function() return dc:GetDuel(LocalPlayer) end)
-    if not ok or not duel then return false end
-    local myDuel = duel
-    local myDueler = duel.LocalDueler
-    if not myDueler then return false end
-    local myTeam
-    local ok2, t = pcall(function() return myDueler:Get("TeamID") end)
-    if ok2 then myTeam = t end
-    if myTeam == nil then return false end
-    local ok3, theirDuel = pcall(function() return dc:GetDuel(player) end)
-    if not ok3 or not theirDuel then return false end
-    if theirDuel ~= myDuel then return false end
-    local theirDueler = theirDuel:GetDueler(player)
-    if not theirDueler then return false end
-    local ok4, theirTeam = pcall(function() return theirDueler:Get("TeamID") end)
-    if not ok4 or theirTeam == nil then return false end
-    return theirTeam ~= myTeam
+    local sc = GetSpectateController()
+    if sc and sc.CurrentDuelSubject then
+        local duel = sc.CurrentDuelSubject
+        local localDueler = duel:GetDueler(LocalPlayer)
+        local localTeam = localDueler and localDueler:Get("TeamID") or nil
+        if localTeam and duel.Duelers then
+            for _, dueler in ipairs(duel.Duelers) do
+                if dueler.Player == player then
+                    local team = dueler:Get("TeamID")
+                    return team ~= localTeam
+                end
+            end
+        end
+    end
+    local pTeam = player:GetAttribute("TeamID")
+    local lTeam = LocalPlayer:GetAttribute("TeamID")
+    if pTeam and lTeam then return pTeam ~= lTeam end
+    return false
 end
 
 local function IsEnemyNonDuel(player)
@@ -536,11 +560,9 @@ local function IsEnemyNonDuel(player)
     if not char then return false end
     local hum = char:FindFirstChildOfClass("Humanoid")
     if not hum or hum.Health <= 0 then return false end
-    local myPlayerTeam = LocalPlayer.Team
-    local theirPlayerTeam = player.Team
-    if myPlayerTeam ~= nil and theirPlayerTeam ~= nil then
-        return theirPlayerTeam ~= myPlayerTeam
-    end
+    local pTeam = player:GetAttribute("TeamID")
+    local lTeam = LocalPlayer:GetAttribute("TeamID")
+    if pTeam and lTeam then return pTeam ~= lTeam end
     return true
 end
 
@@ -581,22 +603,75 @@ local function IsLocalAlive()
     if not hum then return false end
     return hum.Health > 0
 end
-local function FindClosestEnemy()
-    local myChar = LocalPlayer.Character
-    if not myChar then return nil end
-    local myRoot = myChar:FindFirstChild("HumanoidRootPart")
-    if not myRoot then return nil end
-    local closest, dist = nil, math.huge
-    for _, p in ipairs(Players:GetPlayers()) do
-        if not IsEnemy(p) then continue end
-        local hum = GetHumanoid(p)
-        if not hum or hum.Health <= 0 then continue end
-        local head = GetHead(p)
-        if not head then continue end
-        local d = (head.Position - myRoot.Position).Magnitude
-        if d < dist then dist, closest = d, p end
+
+local function UpdateDeflection()
+    if not FighterController or not FighterController.Objects then return end
+    local now = tick()
+    if now - deflectionCache.time < CONFIG.DeflectionCacheDuration then
+        for player, val in pairs(deflectionCache.data) do
+            deflecting[player] = val
+        end
+        return
     end
-    return closest
+    deflectionCache.data = {}
+    for _, fighterObj in ipairs(FighterController.Objects) do
+        local player = fighterObj.Player
+        if not player then continue end
+        if not fighterObj.Entity or not fighterObj.Entity:IsAlive() or fighterObj:Get("IsSpectating") then
+            deflectionCache.data[player] = false
+            continue
+        end
+        local equipped = fighterObj.EquippedItem
+        local isKatana = equipped and equipped.ViewModel and equipped.ViewModel.Name == "Katana"
+        local isDeflecting = false
+        if isKatana then
+            isDeflecting = (equipped._attack_cooldown and equipped._attack_cooldown > tick()) or false
+        end
+        deflectionCache.data[player] = isDeflecting
+    end
+    deflectionCache.time = now
+    for player, val in pairs(deflectionCache.data) do
+        deflecting[player] = val
+    end
+end
+
+local function GetClosestTarget()
+    local now = tick()
+    if now - targetCache.time < CONFIG.TargetCacheDuration then
+        if targetCache.player and targetCache.root and targetCache.head then
+            local pChar = targetCache.player.Character
+            if pChar and pChar:FindFirstChild("HumanoidRootPart") and pChar:FindFirstChild("Head") then
+                return targetCache.player, targetCache.root, targetCache.head
+            end
+        end
+    end
+    local char = LocalPlayer.Character
+    if not char then return nil, nil, nil end
+    local myRoot = char:FindFirstChild("HumanoidRootPart")
+    if not myRoot then return nil, nil, nil end
+    local closestPlayer, closestRoot, closestHead = nil, nil, nil
+    local closestDist = 500
+    for _, player in ipairs(Players:GetPlayers()) do
+        if not IsEnemy(player) then continue end
+        local pChar = player.Character
+        if not pChar then continue end
+        local pRoot = pChar:FindFirstChild("HumanoidRootPart")
+        local pHead = pChar:FindFirstChild("Head")
+        local pHum = pChar:FindFirstChildWhichIsA("Humanoid")
+        if not (pRoot and pHead and pHum and pHum.Health > 0) then continue end
+        local dist = (myRoot.Position - pRoot.Position).Magnitude
+        if dist < closestDist then
+            closestDist = dist
+            closestPlayer = player
+            closestRoot = pRoot
+            closestHead = pHead
+        end
+    end
+    targetCache.player = closestPlayer
+    targetCache.root = closestRoot
+    targetCache.head = closestHead
+    targetCache.time = now
+    return closestPlayer, closestRoot, closestHead
 end
 
 local function HasForcefield(player)
@@ -605,23 +680,6 @@ local function HasForcefield(player)
     if char:FindFirstChildOfClass("ForceField") then return true end
     local hum = char:FindFirstChildOfClass("Humanoid")
     if hum and hum:FindFirstChildOfClass("ForceField") then return true end
-    local root = char:FindFirstChild("HumanoidRootPart")
-    if root then
-        for _, c in ipairs(root:GetChildren()) do
-            local n = c.Name:lower()
-            if n:find("invinc") or n:find("shield") then return true end
-        end
-    end
-    local fighter = GetFighter(player)
-    if fighter then
-        local entity = fighter.Entity
-        if entity then
-            local ok, inv = pcall(function() return entity:Get("IsInvincible") end)
-            if ok and inv == true then return true end
-        end
-        local ok2, inv2 = pcall(function() return fighter:Get("IsInvincible") end)
-        if ok2 and inv2 == true then return true end
-    end
     return false
 end
 
@@ -646,82 +704,6 @@ local function GetEquippedGun()
     local item = fighter.EquippedItem
     if item and item.StartShooting then return item end
     return nil
-end
-local function GetWeaponName(gun)
-    if not gun then return "", false end
-    local candidates = { gun.Name, gun._name }
-    local ok, infoName = pcall(function() return gun.Info and gun.Info.Name end)
-    if ok and type(infoName) == "string" then table.insert(candidates, infoName) end
-    local ok2, getVal = pcall(function() return gun:Get("Name") end)
-    if ok2 and type(getVal) == "string" then table.insert(candidates, getVal) end
-    for _, c in ipairs(candidates) do
-        if type(c) == "string" and #c > 0 then
-            local low = c:lower()
-            for _, wname in ipairs(CONFIG.AimbotWeapons) do
-                if low:find(wname, 1, true) then return c, true end
-            end
-        end
-    end
-    return candidates[1] or "", false
-end
-local function IsKnife(gun)
-    if not gun then return false end
-    local candidates = { gun.Name, gun._name }
-    local ok, infoName = pcall(function() return gun.Info and gun.Info.Name end)
-    if ok and type(infoName) == "string" then table.insert(candidates, infoName) end
-    local ok2, getVal = pcall(function() return gun:Get("Name") end)
-    if ok2 and type(getVal) == "string" then table.insert(candidates, getVal) end
-    for _, c in ipairs(candidates) do
-        if type(c) == "string" and c:lower():find("knife", 1, true) then
-            return true
-        end
-    end
-    return false
-end
-
-local function IsReloading(gun)
-    if not gun then return false end
-    local ammo = gun:Get("Ammo")
-    return type(ammo) == "number" and ammo <= 0
-end
-
-local function ApplyCooldownScale(gun)
-    local scale = GetCooldownScale()
-    local info  = gun.Info
-    local now   = tick()
-    local ammo  = gun:Get("Ammo")
-    local has_ammo = (ammo == nil) or (type(ammo) == "number" and ammo > 0)
-
-    if has_ammo then
-        gun._reload_cooldown          = 0
-        gun._reload_cancel_cooldown   = 0
-        gun._reload_cancel_expiration = 0
-        gun._reload_delay             = 0
-    end
-
-    if info and info.ShootCooldown then
-        local cap = now + info.ShootCooldown * scale
-        if gun._shoot_cooldown and gun._shoot_cooldown > cap then
-            gun._shoot_cooldown = cap
-        end
-    else
-        gun._shoot_cooldown = 0
-    end
-
-    gun._shoot_cooldown_no_ammo      = 0
-    gun._last_shot                   = 0
-    gun._is_revolver_quick_shooting  = nil
-    gun._is_input_queueing           = false
-    gun._shot_but_ammo_hasnt_updated = false
-
-    if Power >= 350 then
-        gun._equip_finish  = 0
-        gun._pending_equip = 0
-    end
-
-    if gun._attack_cooldown ~= nil then
-        gun._attack_cooldown = 0
-    end
 end
 
 local function CancelVoidTween()
@@ -838,335 +820,156 @@ local function StartVoidTween()
     runTween()
 end
 
-local function GetSilentAimHead()
-    local t = SilentAimTarget
-    if not t then return nil end
-    local char = t.Character
-    if not char then return nil end
-    local head = char:FindFirstChild("Head") or char:FindFirstChild("HumanoidRootPart")
-    if not head then return nil end
-    return head
-end
+-- ============================================================
+-- FIRE VIA UseItem:FireServer  (encoded cameradata, Start + Stop)
+-- ============================================================
+local function FireShotRemote(item, desyncCF, targetHead)
+    if not item or not targetHead then return false end
+    local util = GetUtility()
+    local enum = GetEnumLib()
+    local remote = GetUseItemRemote()
+    if not util or not enum or not remote then return false end
 
-local function SnapCameraToSilentAim()
-    local head = GetSilentAimHead()
-    if not head then return false end
-    local origin = Camera.CFrame.Position
-    local aimPos = head.Position + CONFIG.AimPointOffset
-    if (aimPos - origin).Magnitude < 0.001 then return false end
-    Camera.CFrame = CFrame.lookAt(origin, aimPos)
-    return true
-end
+    local originPos = desyncCF and desyncCF.Position or targetHead.Position
+    local targetPos = targetHead.Position
+    local aimCF = CFrame.lookAt(originPos, targetPos)
+    local targetCF = targetHead.CFrame
 
-local function SilentAimRenderStep()
-    if not SilentAimActive then return end
-    if not IsLocalAlive() then return end
-    local head = GetSilentAimHead()
-    if not head then return end
-    if HoldFramesLeft > 0 then
-        HoldFramesLeft = HoldFramesLeft - 1
-    end
-    SnapCameraToSilentAim()
-end
-
-local function StartSilentAim(target)
-    SilentAimTarget = target
-    SilentAimActive = true
-    HoldFramesLeft  = 0
-    pcall(function()
-        RunService:UnbindFromRenderStep(SilentAimBindName)
-    end)
-    RunService:BindToRenderStep(
-        SilentAimBindName,
-        CONFIG.SilentAimPriority,
-        SilentAimRenderStep
+    local randomOffset = Vector3.new(
+        (math.random() - 0.5) * 0.1,
+        (math.random() - 0.5) * 0.1,
+        (math.random() - 0.5) * 0.1
     )
-end
+    local aimedPos = targetPos + randomOffset
+    local objSpaceHeadOffset = targetHead.CFrame:ToObjectSpace(CFrame.new(aimedPos))
 
-local function StopSilentAim()
-    SilentAimActive = false
-    SilentAimTarget = nil
-    HoldFramesLeft  = 0
-    pcall(function()
-        RunService:UnbindFromRenderStep(SilentAimBindName)
+    local cameradata = {}
+    cameradata[utf8.char(1)] = {
+        [utf8.char(0)] = util:EncodeCFrame(aimCF),
+        [utf8.char(1)] = util:EncodeCFrame(targetCF),
+        [utf8.char(2)] = targetHead,
+        [utf8.char(3)] = util:EncodeCFrame(objSpaceHeadOffset)
+    }
+
+    local ok1 = pcall(function()
+        remote:FireServer(
+            item:Get("ObjectID"),
+            enum:ToEnum("StartShooting"),
+            cameradata,
+            nil
+        )
     end)
+
+    local ok2 = pcall(function()
+        remote:FireServer(
+            item:Get("ObjectID"),
+            enum:ToEnum("StopShooting"),
+            nil,
+            nil
+        )
+    end)
+
+    return ok1 and ok2
 end
 
 -- ============================================================
--- PER-FRAME DESYNC TELEPORT + FIRE (moving-target + knife-only behind)
+-- DESYNC TP  (heartbeat, restored via BindToRenderStep 101)
 -- ============================================================
-local DesyncPendingRestore = false
-local DesyncSavedCF, DesyncSavedVel, DesyncSavedRotVel
+local currentDesyncCF = nil
 
-local function DesyncRestoreStep()
-    if not DesyncPendingRestore then return end
-    DesyncPendingRestore = false
-    local myChar = LocalPlayer.Character
-    local myRoot = myChar and myChar:FindFirstChild("HumanoidRootPart")
-    if myRoot and DesyncSavedCF then
-        myRoot.CFrame      = DesyncSavedCF
-        myRoot.Velocity    = DesyncSavedVel
-        myRoot.RotVelocity = DesyncSavedRotVel
-    end
-    DesyncSavedCF = nil
-end
-
-pcall(function()
-    RunService:UnbindFromRenderStep(CONFIG.DesyncBindName)
-end)
-RunService:BindToRenderStep(
-    CONFIG.DesyncBindName,
-    CONFIG.DesyncBindPriority,
-    DesyncRestoreStep
-)
-
-local function PerFrameDesyncFire(targetRoot, targetHead, isKnifeMode, targetPlayer)
-    local myChar = LocalPlayer.Character
-    local myRoot = myChar and myChar:FindFirstChild("HumanoidRootPart")
-    if not myRoot then return 0 end
-
-    local gun = GetEquippedGun()
-    if not gun then return 0 end
-    local fighter = gun.ClientFighter
-    if not fighter or not fighter:IsAlive() then return 0 end
-
-    local now = tick()
-    if now - lastFire < CONFIG.FireDelay then return 0 end
-    lastFire = now
-
-    -- Re-resolve live target pose on THIS heartbeat (physics already ran)
-    local tRoot = targetPlayer and targetPlayer.Character
-        and targetPlayer.Character:FindFirstChild("HumanoidRootPart")
-    local tHead = targetPlayer and targetPlayer.Character
-        and (targetPlayer.Character:FindFirstChild("Head") or tRoot)
-    if not tRoot or not tHead then return 0 end
-
-    -- Initial pose: knife => behind, gun => same spot
-    local liveKnifeInit = IsKnife(gun) or isKnifeMode
-    local offset = liveKnifeInit and CONFIG.KnifeDesyncOffset or CONFIG.GunDesyncOffset
-    local desyncPos = (tRoot.CFrame * CFrame.new(offset.X, offset.Y, offset.Z)).Position
-    local desyncCF  = CFrame.lookAt(desyncPos, tHead.Position)
-
-    -- Save current pose
-    DesyncSavedCF      = myRoot.CFrame
-    DesyncSavedVel     = myRoot.Velocity
-    DesyncSavedRotVel  = myRoot.RotVelocity
-
-    -- Apply desync pose; render-step restores it after render
-    myRoot.CFrame = desyncCF
-    DesyncPendingRestore = true
-
-    -- Fire with the desync pose live. Camera re-snapped to LIVE head each shot.
-    local fired = 0
-    local burst = CONFIG.FireBurst
-
-    for _ = 1, burst do
-        -- Re-read live head every shot (handles moving target mid-burst)
-        local liveRoot = targetPlayer and targetPlayer.Character
-            and targetPlayer.Character:FindFirstChild("HumanoidRootPart")
-        local liveHead = targetPlayer and targetPlayer.Character
-            and (targetPlayer.Character:FindFirstChild("Head") or liveRoot)
-        if not liveRoot or not liveHead then break end
-
-        -- Re-check knife state per shot (weapon can swap mid-burst)
-        local liveKnife = IsKnife(gun)
-        local liveOffset = liveKnife and CONFIG.KnifeDesyncOffset or CONFIG.GunDesyncOffset
-
-        -- Re-apply desync pose aiming at the live head
-        local liveDesyncPos = (liveRoot.CFrame * CFrame.new(liveOffset.X, liveOffset.Y, liveOffset.Z)).Position
-        myRoot.CFrame = CFrame.lookAt(liveDesyncPos, liveHead.Position + CONFIG.AimPointOffset)
-
-        -- Snap camera too so any camera-based shot logic also tracks
-        local origin = Camera.CFrame.Position
-        if (liveHead.Position - origin).Magnitude > 0.001 then
-            Camera.CFrame = CFrame.lookAt(origin, liveHead.Position + CONFIG.AimPointOffset)
-        end
-
-        pcall(ApplyCooldownScale, gun)
-        gun._shoot_cooldown  = 0
-        gun._attack_cooldown = 0
-
-        if liveKnife then
-            local ok, res = pcall(function() return fighter:Input("StartAiming") end)
-            if ok and res == true then
-                fired = fired + 1
-                PlayShootSound()
-            end
+local function HeartbeatDesync()
+    RunService.Heartbeat:Connect(function()
+        if not RagebotEnabled then return end
+        UpdateDeflection()
+        local targetPlayer, targetRoot, targetHead = GetClosestTarget()
+        if targetRoot and targetHead then
+            local desyncPos = targetRoot.Position
+                + targetRoot.CFrame.LookVector * CONFIG.DesyncDistance
+                + Vector3.new(0, CONFIG.DesyncHeight, 0)
+            currentDesyncCF = CFrame.lookAt(desyncPos, targetHead.Position)
         else
-            local ammo = gun:Get("Ammo")
-            if type(ammo) == "number" and ammo <= 0 then break end
-            local ok, res = pcall(function() return fighter:Input("StartShooting") end)
-            if ok and res == true then
-                fired = fired + 1
-                PlayShootSound()
-            end
+            currentDesyncCF = nil
         end
-    end
 
-    if fired > 0 then PushNotification("HIT") end
-    return fired
+        local char = LocalPlayer.Character
+        local myRoot = char and char:FindFirstChild("HumanoidRootPart")
+        if not myRoot then return end
+
+        local oldCF     = myRoot.CFrame
+        local oldVel    = myRoot.Velocity
+        local oldRotVel = myRoot.RotVelocity
+
+        if currentDesyncCF then
+            local jitterOffset = Vector3.new(
+                (math.random() - 0.5) * CONFIG.DesyncJitter,
+                0,
+                (math.random() - 0.5) * CONFIG.DesyncJitter
+            )
+            local angleShift = CFrame.Angles(
+                math.rad(CONFIG.DesyncPitch),
+                math.rad(CONFIG.DesyncYaw),
+                math.rad(CONFIG.DesyncRoll)
+            )
+            myRoot.CFrame = currentDesyncCF * angleShift + jitterOffset
+        end
+
+        pcall(function()
+            RunService:UnbindFromRenderStep(CONFIG.DesyncBindName)
+        end)
+        RunService:BindToRenderStep(CONFIG.DesyncBindName, CONFIG.DesyncBindPriority, function()
+            if myRoot then
+                myRoot.CFrame      = oldCF
+                myRoot.Velocity    = oldVel
+                myRoot.RotVelocity = oldRotVel
+            end
+            RunService:UnbindFromRenderStep(CONFIG.DesyncBindName)
+        end)
+    end)
 end
 
-local function HookAmmoSignal()
-    local gun = GetEquippedGun()
-    if not gun then return end
-    if ammoConn then ammoConn:Disconnect(); ammoConn = nil end
-    lastKnownAmmo = gun:Get("Ammo")
-    if type(lastKnownAmmo) ~= "number" then lastKnownAmmo = nil end
-    ammoConn = gun:GetDataChangedSignal("Ammo"):Connect(function()
-        if not RagebotEnabled or not IsShooting then return end
-        local g = GetEquippedGun()
-        if g ~= gun then return end
-        if not IsLocalAlive() then return end
-        local ammo = g:Get("Ammo")
-        if type(ammo) ~= "number" then return end
-        local prev = lastKnownAmmo
-        lastKnownAmmo = ammo
-        if prev and ammo <= prev then return end
-        if ammo <= 0 then return end
-        local target = SilentAimTarget or CurrentTarget
-        if not target then return end
-        local head = GetHead(target)
-        if not head or not head.Parent then return end
-        local fighter = g.ClientFighter
-        if not fighter or not fighter:IsAlive() then return end
-        pcall(ApplyCooldownScale, g)
-        local burst = CONFIG.FireBurst
-        for _ = 1, burst do
-            local liveHead = GetSilentAimHead() or head
-            if not liveHead or not liveHead.Parent then break end
-            local a = g:Get("Ammo")
-            if type(a) == "number" and a <= 0 then break end
-            local origin = Camera.CFrame.Position
-            local aimPos = liveHead.Position + CONFIG.AimPointOffset
-            if (aimPos - origin).Magnitude > 0.001 then
-                Camera.CFrame = CFrame.lookAt(origin, aimPos)
-            end
-            pcall(ApplyCooldownScale, g)
-            g._shoot_cooldown = 0
-            local ok, res = pcall(function() return fighter:Input("StartShooting") end)
-            if ok and res == true then
+-- ============================================================
+-- SEPARATE FIRE LOOP
+-- ============================================================
+local function FireLoop()
+    task.spawn(function()
+        while RagebotEnabled do
+            task.wait(CONFIG.FireRate)
+            if not RagebotEnabled then break end
+            if not IsLocalAlive() then continue end
+
+            local targetPlayer, targetRoot, targetHead = GetClosestTarget()
+            if not targetPlayer or not targetHead or not targetRoot then continue end
+            if deflecting[targetPlayer] then continue end
+
+            local gun = GetEquippedGun()
+            if not gun then continue end
+            local ammo = gun:Get("Ammo")
+            if type(ammo) == "number" and ammo <= 0 then continue end
+
+            local ok = FireShotRemote(gun, currentDesyncCF, targetHead)
+            if ok then
                 PlayShootSound()
-                PushNotification("HIT")
-                HoldFramesLeft = CONFIG.HoldAfterShotFrames
-                SnapCameraToSilentAim()
             end
         end
     end)
 end
-local function UnhookAmmoSignal()
-    if ammoConn then ammoConn:Disconnect(); ammoConn = nil end
-    lastKnownAmmo = nil
-end
 
-local function WaitForRespawn()
-    while RagebotEnabled do
-        if IsLocalAlive() then return end
-        task.wait(0.25)
-    end
-end
-
-local function ProcessTarget(targetPlayer)
-    if not targetPlayer then return false end
-    if not IsLocalAlive() then return false end
-
-    local g0 = GetEquippedGun()
-    if g0 ~= lastHookedGun then
-        lastHookedGun = g0
-        HookAmmoSignal()
-    end
-
-    local head = GetHead(targetPlayer)
-    local root = GetRoot(targetPlayer)
-    if not head or not root then return false end
-
-    local movedBack = false
-    while RagebotEnabled and HasForcefield(targetPlayer) do
-        if not IsLocalAlive() then return false end
-        if not movedBack then
-            movedBack = true
-            RequestReturnToSaved("forcefield")
-        end
-        task.wait(CONFIG.ForcefieldCheckInterval)
-        if not targetPlayer.Parent or not targetPlayer.Character then return false end
-        head = GetHead(targetPlayer)
-        root = GetRoot(targetPlayer)
-        if not head or not root then return false end
-    end
-    if not RagebotEnabled then return false end
-
-    AtSavedPosition = false
-    IsShooting = true
-    ScanAndMute(LocalPlayer.Character)
-    ScanAndMute(Camera)
-
-    local isKnifeMode = IsKnife(g0)
-    StartSilentAim(targetPlayer)
-
-    while RagebotEnabled and IsShooting do
-        if not IsLocalAlive() then break end
-        local hum = GetHumanoid(targetPlayer)
-        if not hum or hum.Health <= 0 then break end
-        if not targetPlayer.Character or not targetPlayer.Character.Parent then break end
-
-        local g = GetEquippedGun()
-        if g then pcall(ApplyCooldownScale, g) end
-
-        if g ~= lastHookedGun then
-            lastHookedGun = g
-            HookAmmoSignal()
-            isKnifeMode = IsKnife(g)
-        end
-
-        if HasForcefield(targetPlayer) then
-            task.wait(CONFIG.ForcefieldCheckInterval)
-            continue
-        end
-
-        local h = GetHead(targetPlayer)
-        local r = GetRoot(targetPlayer)
-        if not h or not r then break end
-
-        if not IsReloading(g) then
-            PerFrameDesyncFire(r, h, isKnifeMode, targetPlayer)
-        end
-
-        task.wait(CONFIG.FireDelay)
-    end
-
-    StopSilentAim()
-    IsShooting = false
-    return true
-end
-
+-- ============================================================
+-- RAGEBOT  (target switch, kill sound, etc.)
+-- ============================================================
 local function RagebotLoop()
     local lastRecheck = 0
     local cachedTarget = nil
     while RagebotEnabled do
         if not IsLocalAlive() then
-            IsShooting = false
-            StopSilentAim()
-            UnhookAmmoSignal()
-            lastHookedGun = nil
-            WaitForRespawn()
-            if RagebotEnabled then
-                local char = LocalPlayer.Character
-                if char then
-                    local root = char:FindFirstChild("HumanoidRootPart")
-                    if root then
-                        SavedCFrame = root.CFrame
-                        AtSavedPosition = true
-                    end
-                end
-                HookAmmoSignal()
-            end
+            task.wait(0.25)
             continue
         end
 
         local now = tick()
         if now - lastRecheck >= CONFIG.TargetRecheckInterval or not cachedTarget then
             lastRecheck = now
-            cachedTarget = FindClosestEnemy()
+            cachedTarget = GetClosestTarget()
         end
 
         if CurrentTarget and CurrentTarget ~= cachedTarget then
@@ -1191,15 +994,15 @@ local function RagebotLoop()
             CurrentTarget = cachedTarget
             if not IsShooting then
                 local char = LocalPlayer.Character
-                if char then
-                    local root = char:FindFirstChild("HumanoidRootPart")
-                    if root then
-                        SavedCFrame = root.CFrame
-                        AtSavedPosition = true
-                    end
+                local root = char and char:FindFirstChild("HumanoidRootPart")
+                if root then
+                    SavedCFrame = root.CFrame
+                    AtSavedPosition = true
                 end
             end
-            ProcessTarget(cachedTarget)
+            IsShooting = true
+            ScanAndMute(LocalPlayer.Character)
+            ScanAndMute(Camera)
 
             local postHum = GetHumanoid(cachedTarget)
             if postHum and postHum.Health <= 0 and lastKillPlayedFor ~= cachedTarget then
@@ -1209,14 +1012,12 @@ local function RagebotLoop()
         else
             CurrentTarget = nil
             IsShooting    = false
-            StopSilentAim()
             RequestReturnToSaved("no-target")
-            task.wait(0.25)
         end
 
         SyncSavedPositionIfIdle()
+        task.wait(0.05)
     end
-
     StopVoidTween()
 end
 
@@ -1232,18 +1033,18 @@ local function ToggleRagebot()
         AtSavedPosition = true
         PendingReturn = false
         lastKillPlayedFor = nil
-        HookAmmoSignal()
+        targetCache.time = 0
+        deflectionCache.time = 0
+        HeartbeatDesync()
+        FireLoop()
         task.spawn(RagebotLoop)
         PushNotification("RAGEBOT: ON")
     else
         IsShooting = false
-        StopSilentAim()
         AtSavedPosition = false
         PendingReturn = false
         RequestReturnToSaved("toggle-off")
-        UnhookAmmoSignal()
         ClearNotifications()
-        lastHookedGun = nil
         PushNotification("RAGEBOT: OFF")
     end
 end
@@ -1256,9 +1057,6 @@ local function ToggleMode()
     end
     PushNotification("MODE: " .. (TargetMode == "duel" and "DUEL" or "NON DUEL"))
     CurrentTarget = nil
-    if RagebotEnabled then
-        StopSilentAim()
-    end
 end
 
 local function ToggleVoidSpam()
@@ -1715,8 +1513,6 @@ LocalPlayer.CharacterAdded:Connect(function(char)
             SavedCFrame = root.CFrame
             AtSavedPosition = true
         end
-        lastHookedGun = nil
-        HookAmmoSignal()
     end
 end)
 
@@ -1724,4 +1520,4 @@ if LocalPlayer.Character then
     HookGunSoundMute(LocalPlayer.Character)
 end
 
-print("[Rudraware] Knife desync = behind (+Z local). Gun desync = same spot.")
+print("[Rudraware] UseItem:FireServer direct fire + encoded cameradata + desync angles + caching.")
