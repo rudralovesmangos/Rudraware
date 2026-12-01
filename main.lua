@@ -82,6 +82,23 @@ local NoclipEnabled     = false
 local CharLoopConnection = nil
 local JumpRequestConn    = nil
 
+-- Combat state
+local AimbotEnabled          = false
+local AimbotSmoothness       = 0.15
+local AimbotFOVEnabled       = true
+local AimbotFOVSize          = 120
+local SilentAimEnabled       = false
+local SilentAimFOVEnabled    = true
+local SilentAimFOVSize       = 120
+
+-- Visuals state
+local ESPEnabled             = false
+local ESPBoxes               = true
+local ESPHealth              = true
+local ESPSkeleton            = true
+local ESPTeammates           = false
+local ESPEnemys              = true
+
 local notifStack        = {}
 local NOTIF_HEIGHT      = 26
 local NOTIF_GAP         = 4
@@ -121,6 +138,20 @@ ScreenGui.DisplayOrder = 999
 pcall(function() ScreenGui.Parent = CoreGui end)
 if not ScreenGui.Parent then
     ScreenGui.Parent = LocalPlayer:WaitForChild("PlayerGui")
+end
+
+-- DEVICE DETECTION + SCALING
+local IS_MOBILE  = UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled
+local IS_CONSOLE = UserInputService.GamepadEnabled and not UserInputService.KeyboardEnabled and not UserInputService.TouchEnabled
+local IS_PC      = not IS_MOBILE and not IS_CONSOLE
+
+local PC_WIDTH, PC_HEIGHT = 720, 520
+
+local ToggleBtn_W, ToggleBtn_H = 90, 30
+local LockBtn_W,   LockBtn_H   = 90, 30
+if IS_PC then
+    ToggleBtn_W, ToggleBtn_H = 70, 24
+    LockBtn_W,   LockBtn_H   = 70, 24
 end
 
 local function addCorner(parent, r)
@@ -173,8 +204,8 @@ end
 
 local ToggleBtn = Instance.new("TextButton")
 ToggleBtn.Name = "ToggleBtn"
-ToggleBtn.Size = UDim2.new(0, 90, 0, 30)
-ToggleBtn.Position = UDim2.new(0, 20, 0, 20)
+ToggleBtn.Size = UDim2.new(0, ToggleBtn_W, 0, ToggleBtn_H)
+ToggleBtn.Position = UDim2.new(0, 16, 0, 16)
 ToggleBtn.BackgroundColor3 = COLORS.PanelDark
 ToggleBtn.Text = "TOGGLE"
 ToggleBtn.TextColor3 = COLORS.Text
@@ -188,8 +219,8 @@ addStroke(ToggleBtn, COLORS.Stroke, 1)
 
 local LockBtn = Instance.new("TextButton")
 LockBtn.Name = "LockBtn"
-LockBtn.Size = UDim2.new(0, 90, 0, 30)
-LockBtn.Position = UDim2.new(0, 20, 0, 58)
+LockBtn.Size = UDim2.new(0, LockBtn_W, 0, LockBtn_H)
+LockBtn.Position = UDim2.new(0, 16, 0, 16 + ToggleBtn_H + 6)
 LockBtn.BackgroundColor3 = COLORS.PanelDark
 LockBtn.Text = "UNLOCKED"
 LockBtn.TextColor3 = COLORS.Text
@@ -203,8 +234,13 @@ addStroke(LockBtn, COLORS.Stroke, 1)
 
 local MainFrame = Instance.new("Frame")
 MainFrame.Name = "MainFrame"
-MainFrame.Size = UDim2.new(1, -40, 1, -40)
-MainFrame.Position = UDim2.new(0, 20, 0, 20)
+if IS_PC or IS_CONSOLE then
+    MainFrame.Size = UDim2.new(0, PC_WIDTH, 0, PC_HEIGHT)
+    MainFrame.Position = UDim2.new(0.5, -PC_WIDTH / 2, 0.5, -PC_HEIGHT / 2)
+else
+    MainFrame.Size = UDim2.new(1, -40, 1, -40)
+    MainFrame.Position = UDim2.new(0, 20, 0, 20)
+end
 MainFrame.BackgroundColor3 = COLORS.Background
 MainFrame.BorderSizePixel = 0
 MainFrame.Parent = ScreenGui
@@ -635,6 +671,33 @@ local function UpdateDeflection()
     end
 end
 
+-- HasForcefield MUST be declared before GetClosestTarget (which calls it)
+local function HasForcefield(player)
+    local char = player.Character
+    if not char then return false end
+    if char:FindFirstChildOfClass("ForceField") then return true end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if hum and hum:FindFirstChildOfClass("ForceField") then return true end
+    local root = char:FindFirstChild("HumanoidRootPart")
+    if root then
+        for _, c in ipairs(root:GetChildren()) do
+            local n = c.Name:lower()
+            if n:find("invinc") or n:find("shield") then return true end
+        end
+    end
+    local fighter = GetFighter(player)
+    if fighter then
+        local entity = fighter.Entity
+        if entity then
+            local ok, inv = pcall(function() return entity:Get("IsInvincible") end)
+            if ok and inv == true then return true end
+        end
+        local ok2, inv2 = pcall(function() return fighter:Get("IsInvincible") end)
+        if ok2 and inv2 == true then return true end
+    end
+    return false
+end
+
 local function GetClosestTarget()
     local now = tick()
     if now - targetCache.time < CONFIG.TargetCacheDuration then
@@ -659,6 +722,7 @@ local function GetClosestTarget()
         local pHead = pChar:FindFirstChild("Head")
         local pHum = pChar:FindFirstChildWhichIsA("Humanoid")
         if not (pRoot and pHead and pHum and pHum.Health > 0) then continue end
+        if HasForcefield(player) then continue end
         local dist = (myRoot.Position - pRoot.Position).Magnitude
         if dist < closestDist then
             closestDist = dist
@@ -672,15 +736,6 @@ local function GetClosestTarget()
     targetCache.head = closestHead
     targetCache.time = now
     return closestPlayer, closestRoot, closestHead
-end
-
-local function HasForcefield(player)
-    local char = player.Character
-    if not char then return false end
-    if char:FindFirstChildOfClass("ForceField") then return true end
-    local hum = char:FindFirstChildOfClass("Humanoid")
-    if hum and hum:FindFirstChildOfClass("ForceField") then return true end
-    return false
 end
 
 local function TeleportToSaved()
@@ -939,6 +994,7 @@ local function FireLoop()
 
             local targetPlayer, targetRoot, targetHead = GetClosestTarget()
             if not targetPlayer or not targetHead or not targetRoot then continue end
+            if HasForcefield(targetPlayer) then continue end
             if deflecting[targetPlayer] then continue end
 
             local gun = GetEquippedGun()
@@ -1134,6 +1190,493 @@ end
 StartCharLoop()
 StartJumpRequest()
 
+-- ============================================================
+-- FOV CIRCLE
+-- ============================================================
+local FOVGui = Instance.new("ScreenGui")
+FOVGui.Name = "RudrawareFOV"
+FOVGui.ResetOnSpawn = false
+FOVGui.IgnoreGuiInset = true
+FOVGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+FOVGui.DisplayOrder = 996
+pcall(function() FOVGui.Parent = CoreGui end)
+if not FOVGui.Parent then
+    FOVGui.Parent = LocalPlayer:WaitForChild("PlayerGui")
+end
+
+local FOVCircle = Instance.new("Frame")
+FOVCircle.Name = "FOVCircle"
+FOVCircle.AnchorPoint = Vector2.new(0.5, 0.5)
+FOVCircle.Position = UDim2.new(0.5, 0, 0.5, 0)
+FOVCircle.Size = UDim2.new(0, 240, 0, 240)
+FOVCircle.BackgroundTransparency = 1
+FOVCircle.BorderSizePixel = 0
+FOVCircle.Visible = false
+FOVCircle.Parent = FOVGui
+
+local FOVCorner = Instance.new("UICorner")
+FOVCorner.CornerRadius = UDim.new(1, 0)
+FOVCorner.Parent = FOVCircle
+
+local FOVStroke = Instance.new("UIStroke")
+FOVStroke.Thickness = 1.5
+FOVStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+FOVStroke.Color = Color3.fromRGB(255, 0, 0)
+FOVStroke.Parent = FOVCircle
+
+local fovHue = 0
+RunService.RenderStepped:Connect(function(dt)
+    fovHue = (fovHue + dt * 0.35) % 1
+    FOVStroke.Color = Color3.fromHSV(fovHue, 1, 1)
+end)
+
+local function UpdateFOVCircle()
+    local wantAimbot = AimbotEnabled and AimbotFOVEnabled
+    local wantSilent = SilentAimEnabled and SilentAimFOVEnabled
+    if not (wantAimbot or wantSilent) then
+        FOVCircle.Visible = false
+        return
+    end
+    FOVCircle.Visible = true
+    local size = wantAimbot and AimbotFOVSize or SilentAimFOVSize
+    FOVCircle.Size = UDim2.new(0, size * 2, 0, size * 2)
+end
+
+-- ============================================================
+-- HELPERS: world-to-screen, FOV check, screen-space closest
+-- ============================================================
+local function WorldToScreen(worldPos)
+    local screen, onScreen = Camera:WorldToViewportPoint(worldPos)
+    if not onScreen or screen.Z < 0 then
+        return nil, false
+    end
+    return Vector2.new(screen.X, screen.Y), true
+end
+
+local function GetScreenClosestTarget(fovSize, requireFOV)
+    local center = Camera.ViewportSize / 2
+    local bestPlayer, bestHead, bestDist = nil, nil, math.huge
+    for _, p in ipairs(Players:GetPlayers()) do
+        if not IsEnemy(p) then continue end
+        if HasForcefield(p) then continue end
+        local hum = GetHumanoid(p)
+        if not hum or hum.Health <= 0 then continue end
+        local head = GetHead(p)
+        if not head then continue end
+        local sp, onScreen = WorldToScreen(head.Position)
+        if not onScreen or not sp then continue end
+        local d = (sp - center).Magnitude
+        if requireFOV and d > fovSize then continue end
+        if d < bestDist then
+            bestDist = d
+            bestPlayer = p
+            bestHead = head
+        end
+    end
+    return bestPlayer, bestHead
+end
+
+-- ============================================================
+-- AIMBOT
+-- ============================================================
+local aimbotTarget = nil
+local aimbotRestoreCamera = nil
+
+local function AimbotRenderStep(dt)
+    if not AimbotEnabled then return end
+    if not IsLocalAlive() then return end
+
+    local fovSize = AimbotFOVSize
+    local target, head = GetScreenClosestTarget(fovSize, true)
+    aimbotTarget = target
+
+    if not target or not head then return end
+
+    local origin = Camera.CFrame.Position
+    local desired = CFrame.lookAt(origin, head.Position)
+
+    if AimbotSmoothness <= 0 then
+        Camera.CFrame = desired
+    else
+        local alpha = math.clamp(dt / AimbotSmoothness, 0, 1)
+        Camera.CFrame = Camera.CFrame:Lerp(desired, alpha)
+    end
+end
+
+local function StartAimbot()
+    if not aimbotRestoreCamera then
+        aimbotRestoreCamera = Camera.CameraType
+    end
+    Camera.CameraType = Enum.CameraType.Scriptable
+    pcall(function()
+        RunService:UnbindFromRenderStep("__rudraware_aimbot")
+    end)
+    RunService:BindToRenderStep(
+        "__rudraware_aimbot",
+        Enum.RenderPriority.Camera.Value + 1,
+        AimbotRenderStep
+    )
+end
+
+local function StopAimbot()
+    pcall(function()
+        RunService:UnbindFromRenderStep("__rudraware_aimbot")
+    end)
+    aimbotTarget = nil
+    if aimbotRestoreCamera then
+        Camera.CameraType = aimbotRestoreCamera
+    else
+        Camera.CameraType = Enum.CameraType.Custom
+    end
+    aimbotRestoreCamera = nil
+end
+
+-- ============================================================
+-- SILENT AIM
+-- ============================================================
+local function SilentAimSpoofFire(gun, targetHead)
+    if not gun or not targetHead then return false end
+    local util = GetUtility()
+    local enum = GetEnumLib()
+    local remote = GetUseItemRemote()
+    if not util or not enum or not remote then return false end
+
+    local aimCF = Camera.CFrame
+    local targetPos = targetHead.Position
+    local targetCF = targetHead.CFrame
+
+    local randomOffset = Vector3.new(
+        (math.random() - 0.5) * 0.1,
+        (math.random() - 0.5) * 0.1,
+        (math.random() - 0.5) * 0.1
+    )
+    local aimedPos = targetPos + randomOffset
+    local objSpaceHeadOffset = targetHead.CFrame:ToObjectSpace(CFrame.new(aimedPos))
+
+    local cameradata = {}
+    cameradata[utf8.char(1)] = {
+        [utf8.char(0)] = util:EncodeCFrame(aimCF),
+        [utf8.char(1)] = util:EncodeCFrame(targetCF),
+        [utf8.char(2)] = targetHead,
+        [utf8.char(3)] = util:EncodeCFrame(objSpaceHeadOffset)
+    }
+
+    local ok1 = pcall(function()
+        remote:FireServer(gun:Get("ObjectID"), enum:ToEnum("StartShooting"), cameradata, nil)
+    end)
+    local ok2 = pcall(function()
+        remote:FireServer(gun:Get("ObjectID"), enum:ToEnum("StopShooting"), nil, nil)
+    end)
+    return ok1 and ok2
+end
+
+local silentAimLastShot = 0
+UserInputService.InputBegan:Connect(function(input, gp)
+    if gp then return end
+    if not SilentAimEnabled then return end
+    if input.UserInputType ~= Enum.UserInputType.MouseButton1 then return end
+
+    local now = tick()
+    if now - silentAimLastShot < 0.05 then return end
+    silentAimLastShot = now
+
+    local target, head = GetScreenClosestTarget(SilentAimFOVSize, true)
+    if not target or not head then return end
+
+    local gun = GetEquippedGun()
+    if not gun then return end
+    SilentAimSpoofFire(gun, head)
+end)
+
+-- ============================================================
+-- ESP
+-- ============================================================
+local ESPGui = Instance.new("ScreenGui")
+ESPGui.Name = "RudrawareESP"
+ESPGui.ResetOnSpawn = false
+ESPGui.IgnoreGuiInset = true
+ESPGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+ESPGui.DisplayOrder = 995
+pcall(function() ESPGui.Parent = CoreGui end)
+if not ESPGui.Parent then
+    ESPGui.Parent = LocalPlayer:WaitForChild("PlayerGui")
+end
+
+local ESPFrameCache = {}
+local DrawingCache = {}
+local HAS_DRAWING = (typeof(Drawing) == "table" and typeof(Drawing.new) == "function")
+
+local function CreateFrameESP(player)
+    local box = Instance.new("Frame")
+    box.Name = "ESP_" .. player.Name
+    box.BackgroundTransparency = 1
+    box.BorderSizePixel = 1
+    box.BorderColor3 = Color3.fromRGB(255, 0, 0)
+    box.Visible = false
+    box.Parent = ESPGui
+
+    local healthBg = Instance.new("Frame")
+    healthBg.Name = "HealthBg"
+    healthBg.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+    healthBg.BorderSizePixel = 0
+    healthBg.Visible = false
+    healthBg.Parent = ESPGui
+
+    local health = Instance.new("Frame")
+    health.Name = "Health"
+    health.BackgroundColor3 = Color3.fromRGB(0, 255, 0)
+    health.BorderSizePixel = 0
+    health.Visible = false
+    health.Parent = ESPGui
+
+    return { box = box, healthBg = healthBg, health = health }
+end
+
+local function CreateDrawingESP(player)
+    local box = Drawing.new("Square")
+    box.Thickness = 1
+    box.Color = Color3.fromRGB(255, 0, 0)
+    box.Filled = false
+    box.Visible = false
+
+    local health = Drawing.new("Line")
+    health.Thickness = 2
+    health.Color = Color3.fromRGB(0, 255, 0)
+    health.Visible = false
+
+    local healthBg = Drawing.new("Line")
+    healthBg.Thickness = 2
+    healthBg.Color = Color3.fromRGB(0, 0, 0)
+    healthBg.Visible = false
+
+    local skel = {}
+    for i = 1, 9 do
+        local l = Drawing.new("Line")
+        l.Thickness = 1
+        l.Color = Color3.fromRGB(255, 255, 255)
+        l.Visible = false
+        skel[i] = l
+    end
+
+    return { box = box, health = health, healthBg = healthBg, skel = skel }
+end
+
+local function DestroyESPFor(player)
+    if ESPFrameCache[player] then
+        if ESPFrameCache[player].box then ESPFrameCache[player].box:Destroy() end
+        if ESPFrameCache[player].healthBg then ESPFrameCache[player].healthBg:Destroy() end
+        if ESPFrameCache[player].health then ESPFrameCache[player].health:Destroy() end
+        ESPFrameCache[player] = nil
+    end
+    if DrawingCache[player] then
+        local d = DrawingCache[player]
+        if d.box then d.box:Remove() end
+        if d.health then d.health:Remove() end
+        if d.healthBg then d.healthBg:Remove() end
+        if d.skel then for _, l in ipairs(d.skel) do l:Remove() end end
+        DrawingCache[player] = nil
+    end
+end
+
+local function IsTeammate(player)
+    local myTeam = LocalPlayer:GetAttribute("TeamID")
+    local theirTeam = player:GetAttribute("TeamID")
+    if myTeam ~= nil and theirTeam ~= nil and myTeam == theirTeam then
+        return true
+    end
+    return false
+end
+
+local function DrawESPFor(player)
+    local char = player.Character
+    if not char then return end
+    local head = char:FindFirstChild("Head")
+    local root = char:FindFirstChild("HumanoidRootPart")
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if not head or not root or not hum or hum.Health <= 0 then
+        if ESPFrameCache[player] then
+            ESPFrameCache[player].box.Visible = false
+            ESPFrameCache[player].healthBg.Visible = false
+            ESPFrameCache[player].health.Visible = false
+        end
+        if DrawingCache[player] then
+            DrawingCache[player].box.Visible = false
+            DrawingCache[player].health.Visible = false
+            DrawingCache[player].healthBg.Visible = false
+            for _, l in ipairs(DrawingCache[player].skel) do l.Visible = false end
+        end
+        return
+    end
+
+    local teammate = IsTeammate(player)
+    if teammate and not ESPTeammates then return end
+    if not teammate and not ESPEnemys then return end
+
+    local headPos, headOn = WorldToScreen(head.Position + Vector3.new(0, 1, 0))
+    local rootPos, rootOn = WorldToScreen(root.Position - Vector3.new(0, 2.5, 0))
+    if not headOn or not rootOn or not headPos or not rootPos then
+        if ESPFrameCache[player] then
+            ESPFrameCache[player].box.Visible = false
+            ESPFrameCache[player].healthBg.Visible = false
+            ESPFrameCache[player].health.Visible = false
+        end
+        if DrawingCache[player] then
+            DrawingCache[player].box.Visible = false
+            DrawingCache[player].health.Visible = false
+            DrawingCache[player].healthBg.Visible = false
+            for _, l in ipairs(DrawingCache[player].skel) do l.Visible = false end
+        end
+        return
+    end
+
+    local boxTop = headPos
+    local boxBottom = rootPos
+    local boxHeight = boxBottom.Y - boxTop.Y
+    local boxWidth = boxHeight * 0.55
+    local boxX = boxTop.X - boxWidth / 2
+    local boxY = boxTop.Y
+
+    local color = teammate and Color3.fromRGB(0, 200, 255) or Color3.fromRGB(255, 40, 40)
+
+    if not HAS_DRAWING then
+        local entry = ESPFrameCache[player]
+        if not entry then
+            entry = CreateFrameESP(player)
+            ESPFrameCache[player] = entry
+        end
+        if ESPBoxes then
+            entry.box.Visible = true
+            entry.box.Position = UDim2.new(0, boxX, 0, boxY)
+            entry.box.Size = UDim2.new(0, boxWidth, 0, boxHeight)
+            entry.box.BorderColor3 = color
+        else
+            entry.box.Visible = false
+        end
+        if ESPHealth then
+            local hp = math.clamp(hum.Health / hum.MaxHealth, 0, 1)
+            entry.healthBg.Visible = true
+            entry.healthBg.Position = UDim2.new(0, boxX - 5, 0, boxY)
+            entry.healthBg.Size = UDim2.new(0, 3, 0, boxHeight)
+            entry.health.Visible = true
+            entry.health.Position = UDim2.new(0, boxX - 5, 0, boxY + boxHeight * (1 - hp))
+            entry.health.Size = UDim2.new(0, 3, 0, boxHeight * hp)
+            entry.health.BackgroundColor3 = Color3.fromRGB(255 * (1 - hp), 255 * hp, 0)
+        else
+            entry.healthBg.Visible = false
+            entry.health.Visible = false
+        end
+        return
+    end
+
+    local entry = DrawingCache[player]
+    if not entry then
+        entry = CreateDrawingESP(player)
+        DrawingCache[player] = entry
+    end
+
+    if ESPBoxes then
+        entry.box.Visible = true
+        entry.box.Size = Vector2.new(boxWidth, boxHeight)
+        entry.box.Position = Vector2.new(boxX, boxY)
+        entry.box.Color = color
+    else
+        entry.box.Visible = false
+    end
+
+    if ESPHealth then
+        local hp = math.clamp(hum.Health / hum.MaxHealth, 0, 1)
+        entry.healthBg.Visible = true
+        entry.healthBg.From = Vector2.new(boxX - 5, boxY)
+        entry.healthBg.To = Vector2.new(boxX - 5, boxY + boxHeight)
+        entry.healthBg.Color = Color3.fromRGB(0, 0, 0)
+
+        entry.health.Visible = true
+        entry.health.From = Vector2.new(boxX - 5, boxY + boxHeight * (1 - hp))
+        entry.health.To = Vector2.new(boxX - 5, boxY + boxHeight)
+        entry.health.Color = Color3.fromRGB(255 * (1 - hp), 255 * hp, 0)
+    else
+        entry.healthBg.Visible = false
+        entry.health.Visible = false
+    end
+
+    if ESPSkeleton then
+        local function pt(partName)
+            local part = char:FindFirstChild(partName)
+            if not part then return nil end
+            local p, on = WorldToScreen(part.Position)
+            if not on or not p then return nil end
+            return p
+        end
+        local hPos = pt("Head")
+        local rootPos2 = pt("HumanoidRootPart")
+        local lArm = pt("LeftUpperArm")
+        local rArm = pt("RightUpperArm")
+        local lHand = pt("LeftLowerArm")
+        local rHand = pt("RightLowerArm")
+        local lLeg = pt("LeftUpperLeg")
+        local rLeg = pt("RightUpperLeg")
+        local lFoot = pt("LeftLowerLeg")
+        local rFoot = pt("RightLowerLeg")
+
+        local segs = {
+            {hPos, rootPos2},
+            {rootPos2, lArm},
+            {rootPos2, rArm},
+            {lArm, lHand},
+            {rArm, rHand},
+            {rootPos2, lLeg},
+            {rootPos2, rLeg},
+            {lLeg, lFoot},
+            {rLeg, rFoot},
+        }
+        for i = 1, 9 do
+            local line = entry.skel[i]
+            local seg = segs[i]
+            if seg and seg[1] and seg[2] then
+                line.Visible = true
+                line.From = seg[1]
+                line.To = seg[2]
+                line.Color = color
+            else
+                line.Visible = false
+            end
+        end
+    else
+        for _, l in ipairs(entry.skel) do l.Visible = false end
+    end
+end
+
+RunService.RenderStepped:Connect(function()
+    if not ESPEnabled then
+        for player in pairs(ESPFrameCache) do
+            if ESPFrameCache[player].box then ESPFrameCache[player].box.Visible = false end
+            if ESPFrameCache[player].healthBg then ESPFrameCache[player].healthBg.Visible = false end
+            if ESPFrameCache[player].health then ESPFrameCache[player].health.Visible = false end
+        end
+        for player in pairs(DrawingCache) do
+            if DrawingCache[player].box then DrawingCache[player].box.Visible = false end
+            if DrawingCache[player].healthBg then DrawingCache[player].healthBg.Visible = false end
+            if DrawingCache[player].health then DrawingCache[player].health.Visible = false end
+            if DrawingCache[player].skel then
+                for _, l in ipairs(DrawingCache[player].skel) do l.Visible = false end
+            end
+        end
+        return
+    end
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= LocalPlayer then
+            DrawESPFor(player)
+        end
+    end
+end)
+
+Players.PlayerRemoving:Connect(function(p)
+    DestroyESPFor(p)
+end)
+
+-- ============================================================
+-- UI BUILDERS
+-- ============================================================
 local Sections = { "Rage", "Combat", "Character", "Visuals", "Discord", "Me", "Config" }
 local sectionButtons = {}
 local activeSection = nil
@@ -1360,32 +1903,229 @@ local function buildRageTab(myGen)
     )
 end
 
+local function buildCombatTab(myGen)
+    if myGen ~= sectionGeneration then return end
+
+    local columnsRow = Instance.new("Frame")
+    columnsRow.Size = UDim2.new(1, -8, 0, 0)
+    columnsRow.AutomaticSize = Enum.AutomaticSize.Y
+    columnsRow.BackgroundTransparency = 1
+    columnsRow.LayoutOrder = 1
+    columnsRow.Parent = ContentBody
+    local colLayout = Instance.new("UIListLayout")
+    colLayout.FillDirection = Enum.FillDirection.Horizontal
+    colLayout.Padding = UDim.new(0, 12)
+    colLayout.SortOrder = Enum.SortOrder.LayoutOrder
+    colLayout.VerticalAlignment = Enum.VerticalAlignment.Top
+    colLayout.Parent = columnsRow
+
+    local function makeColumn(name, order)
+        local col = Instance.new("Frame")
+        col.Name = name
+        col.Size = UDim2.new(0.5, -6, 0, 0)
+        col.AutomaticSize = Enum.AutomaticSize.Y
+        col.BackgroundTransparency = 1
+        col.LayoutOrder = order
+        col.Parent = columnsRow
+
+        local header = Instance.new("TextLabel")
+        header.Size = UDim2.new(1, 0, 0, 22)
+        header.BackgroundTransparency = 1
+        header.Text = name
+        header.TextColor3 = COLORS.TextDim
+        header.Font = FONT
+        header.TextSize = 13
+        header.TextXAlignment = Enum.TextXAlignment.Left
+        header.Parent = col
+
+        local list = Instance.new("Frame")
+        list.Size = UDim2.new(1, 0, 0, 0)
+        list.Position = UDim2.new(0, 0, 0, 26)
+        list.AutomaticSize = Enum.AutomaticSize.Y
+        list.BackgroundTransparency = 1
+        list.Parent = col
+
+        local listLayout = Instance.new("UIListLayout")
+        listLayout.FillDirection = Enum.FillDirection.Vertical
+        listLayout.Padding = UDim.new(0, 6)
+        listLayout.SortOrder = Enum.SortOrder.LayoutOrder
+        listLayout.Parent = list
+
+        return list
+    end
+
+    local aimCol = makeColumn("Aimbot", 1)
+    local aimOrder = 1
+
+    local aimToggle = makeToggleButton(aimCol, aimOrder,
+        function() return "AIMBOT: " .. (AimbotEnabled and "ON" or "OFF") end,
+        function()
+            AimbotEnabled = not AimbotEnabled
+            if AimbotEnabled then StartAimbot() else StopAimbot() end
+            UpdateFOVCircle()
+        end
+    )
+    aimToggle.Size = UDim2.new(1, -8, 0, 26)
+    aimOrder = aimOrder + 1
+
+    local smoothRow = makeControlRow(aimCol, aimOrder); aimOrder = aimOrder + 1
+    local smoothLbl = Instance.new("TextLabel")
+    smoothLbl.Size = UDim2.new(0, 90, 1, 0)
+    smoothLbl.BackgroundTransparency = 1
+    smoothLbl.Text = "Smooth:"
+    smoothLbl.TextColor3 = COLORS.TextDim
+    smoothLbl.Font = FONT
+    smoothLbl.TextSize = 12
+    smoothLbl.TextXAlignment = Enum.TextXAlignment.Left
+    smoothLbl.Parent = smoothRow
+    makeTextBox(smoothRow, 1, "0", function() return AimbotSmoothness end,
+        function(n) AimbotSmoothness = math.max(0, n) end
+    )
+
+    local aimFovToggle = makeToggleButton(aimCol, aimOrder,
+        function() return "FOV: " .. (AimbotFOVEnabled and "ON" or "OFF") end,
+        function()
+            AimbotFOVEnabled = not AimbotFOVEnabled
+            UpdateFOVCircle()
+        end
+    )
+    aimFovToggle.Size = UDim2.new(1, -8, 0, 26)
+    aimOrder = aimOrder + 1
+
+    local aimFovRow = makeControlRow(aimCol, aimOrder); aimOrder = aimOrder + 1
+    local aimFovLbl = Instance.new("TextLabel")
+    aimFovLbl.Size = UDim2.new(0, 90, 1, 0)
+    aimFovLbl.BackgroundTransparency = 1
+    aimFovLbl.Text = "FOV Size:"
+    aimFovLbl.TextColor3 = COLORS.TextDim
+    aimFovLbl.Font = FONT
+    aimFovLbl.TextSize = 12
+    aimFovLbl.TextXAlignment = Enum.TextXAlignment.Left
+    aimFovLbl.Parent = aimFovRow
+    makeTextBox(aimFovRow, 1, "120", function() return AimbotFOVSize end,
+        function(n)
+            AimbotFOVSize = math.max(10, n)
+            UpdateFOVCircle()
+        end
+    )
+
+    local silentCol = makeColumn("Silent Aim", 2)
+    local sOrder = 1
+
+    local sToggle = makeToggleButton(silentCol, sOrder,
+        function() return "SILENT AIM: " .. (SilentAimEnabled and "ON" or "OFF") end,
+        function()
+            SilentAimEnabled = not SilentAimEnabled
+            UpdateFOVCircle()
+        end
+    )
+    sToggle.Size = UDim2.new(1, -8, 0, 26)
+    sOrder = sOrder + 1
+
+    local sFovToggle = makeToggleButton(silentCol, sOrder,
+        function() return "FOV: " .. (SilentAimFOVEnabled and "ON" or "OFF") end,
+        function()
+            SilentAimFOVEnabled = not SilentAimFOVEnabled
+            UpdateFOVCircle()
+        end
+    )
+    sFovToggle.Size = UDim2.new(1, -8, 0, 26)
+    sOrder = sOrder + 1
+
+    local sFovRow = makeControlRow(silentCol, sOrder); sOrder = sOrder + 1
+    local sFovLbl = Instance.new("TextLabel")
+    sFovLbl.Size = UDim2.new(0, 90, 1, 0)
+    sFovLbl.BackgroundTransparency = 1
+    sFovLbl.Text = "FOV Size:"
+    sFovLbl.TextColor3 = COLORS.TextDim
+    sFovLbl.Font = FONT
+    sFovLbl.TextSize = 12
+    sFovLbl.TextXAlignment = Enum.TextXAlignment.Left
+    sFovLbl.Parent = sFovRow
+    makeTextBox(sFovRow, 1, "120", function() return SilentAimFOVSize end,
+        function(n)
+            SilentAimFOVSize = math.max(10, n)
+            UpdateFOVCircle()
+        end
+    )
+end
+
+local function buildVisualsTab(myGen)
+    if myGen ~= sectionGeneration then return end
+    local order = 1
+
+    local espToggle = makeToggleButton(ContentBody, order,
+        function() return "ESP: " .. (ESPEnabled and "ON" or "OFF") end,
+        function()
+            ESPEnabled = not ESPEnabled
+            PushNotification("ESP: " .. (ESPEnabled and "ON" or "OFF"))
+        end
+    )
+    espToggle.Size = UDim2.new(1, -8, 0, 28)
+    order = order + 1
+
+    local boxToggle = makeToggleButton(ContentBody, order,
+        function() return "BOXES: " .. (ESPBoxes and "ON" or "OFF") end,
+        function() ESPBoxes = not ESPBoxes end
+    )
+    boxToggle.Size = UDim2.new(1, -8, 0, 26)
+    order = order + 1
+
+    local hpToggle = makeToggleButton(ContentBody, order,
+        function() return "HEALTH: " .. (ESPHealth and "ON" or "OFF") end,
+        function() ESPHealth = not ESPHealth end
+    )
+    hpToggle.Size = UDim2.new(1, -8, 0, 26)
+    order = order + 1
+
+    local skelToggle = makeToggleButton(ContentBody, order,
+        function() return "SKELETON: " .. (ESPSkeleton and "ON" or "OFF") end,
+        function() ESPSkeleton = not ESPSkeleton end
+    )
+    skelToggle.Size = UDim2.new(1, -8, 0, 26)
+    order = order + 1
+
+    local teamToggle = makeToggleButton(ContentBody, order,
+        function() return "ESP TEAMMATES: " .. (ESPTeammates and "ON" or "OFF") end,
+        function() ESPTeammates = not ESPTeammates end
+    )
+    teamToggle.Size = UDim2.new(1, -8, 0, 26)
+    order = order + 1
+
+    local enemyToggle = makeToggleButton(ContentBody, order,
+        function() return "ESP ENEMYS: " .. (ESPEnemys and "ON" or "OFF") end,
+        function() ESPEnemys = not ESPEnemys end
+    )
+    enemyToggle.Size = UDim2.new(1, -8, 0, 26)
+    order = order + 1
+end
+
 local function buildCharacterTab(myGen)
     if myGen ~= sectionGeneration then return end
     local order = 1
     local wsRow = makeControlRow(ContentBody, order); order = order + 1
-    local wsBtn = makeToggleButton(wsRow, 1,
+    makeToggleButton(wsRow, 1,
         function() return "WALKSPEED: " .. (WalkSpeedEnabled and "ON" or "OFF") end,
         function()
             WalkSpeedEnabled = not WalkSpeedEnabled
             PushNotification("WALKSPEED: " .. (WalkSpeedEnabled and "ON" or "OFF"))
         end
     )
-    local wsBox = makeTextBox(wsRow, 2, "speed", function() return WalkSpeedValue end,
+    makeTextBox(wsRow, 2, "speed", function() return WalkSpeedValue end,
         function(n)
             WalkSpeedValue = n
             PushNotification("WS = " .. tostring(n))
         end
     )
     local ijRow = makeControlRow(ContentBody, order); order = order + 1
-    local ijBtn = makeToggleButton(ijRow, 1,
+    makeToggleButton(ijRow, 1,
         function() return "INF JUMP: " .. (InfJumpEnabled and "ON" or "OFF") end,
         function()
             InfJumpEnabled = not InfJumpEnabled
             PushNotification("INF JUMP: " .. (InfJumpEnabled and "ON" or "OFF"))
         end
     )
-    local ijBox = makeTextBox(ijRow, 2, "power", function() return JumpPowerValue end,
+    makeTextBox(ijRow, 2, "power", function() return JumpPowerValue end,
         function(n)
             JumpPowerValue = n
             PushNotification("JP = " .. tostring(n))
@@ -1430,6 +2170,10 @@ local function setActiveSection(name)
     end
     if name == "Rage" then
         buildRageTab(myGen)
+    elseif name == "Combat" then
+        buildCombatTab(myGen)
+    elseif name == "Visuals" then
+        buildVisualsTab(myGen)
     elseif name == "Character" then
         buildCharacterTab(myGen)
     elseif name == "Me" then
@@ -1520,4 +2264,4 @@ if LocalPlayer.Character then
     HookGunSoundMute(LocalPlayer.Character)
 end
 
-print("[Rudraware] UseItem:FireServer direct fire + encoded cameradata + desync angles + caching.")
+print("[Rudraware] Fixed ordering: HasForcefield declared before GetClosestTarget.")
